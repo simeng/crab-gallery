@@ -48,7 +48,13 @@ impl ImageParams {
 
 #[derive(Deserialize, Debug, Serialize, Clone, Default)]
 pub struct ImageFile {
+    /// Canonical index key `<dir>/<file>` (as configured via `--dir`).
     pub path: String,
+    /// Canonical on-disk location for filesystem operations. Usually equal to
+    /// `path`, but may differ when the display prefix isn't a usable path.
+    /// Never serialized (internal detail, not part of the API contract).
+    #[serde(skip_serializing)]
+    pub fs_path: String,
     pub title: Option<String>,
     pub width: i32,
     pub height: i32,

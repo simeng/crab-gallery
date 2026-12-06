@@ -109,5 +109,8 @@ Keep flags in sync with the README's Configuration section and `--help` text.
 - `src/lib.rs`: `resolve_dirs`, `scan_images(dirs)`, `spawn_image_watcher(dirs)`,
   `relative_image_key`, `load_image_info`, filename helpers, unit tests.
 - `src/app.rs`: `AppState`, `ImageFile`, `PreviewCache` (LRU), request params.
+  `ImageFile.path` is the display key; `ImageFile.fs_path` (serde-skipped) is
+  the real on-disk location — all filesystem reads must use `fs_path`, never
+  `path`.
 - `src/controllers.rs`: all HTTP handlers incl. the upload endpoint.
 - No polling loop anywhere — notify handles all file changes automatically.

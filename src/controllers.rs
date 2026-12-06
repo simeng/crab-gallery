@@ -20,6 +20,19 @@ use crate::{
     is_supported_image_ext, load_image_info, sanitize_filename, sort_image_list, unique_image_path,
 };
 
+#[cfg(test)]
+mod tests {
+    use super::constant_time_eq;
+
+    #[test]
+    fn constant_time_eq_basics() {
+        assert!(constant_time_eq(b"secret-key", b"secret-key"));
+        assert!(!constant_time_eq(b"secret-key", b"secret-keu"));
+        assert!(!constant_time_eq(b"secret-key", b"other-key-longer"));
+        assert!(constant_time_eq(b"", b""));
+    }
+}
+
 const MAX_PREVIEW_WIDTH: u32 = 4096;
 const MIN_PREVIEW_WIDTH: u32 = 8;
 /// Default width for the main "featured" image in the viewer.
@@ -163,7 +176,7 @@ pub async fn render_image(
     let Some(image) = find_by_title(&state, &path).await else {
         return Err(StatusCode::NOT_FOUND);
     };
-    let full_path = std::path::PathBuf::from(image.path.clone());
+    let full_path = std::path::PathBuf::from(image.fs_path.clone());
 
     let meta = tokio::fs::metadata(&full_path)
         .await
@@ -177,6 +190,18 @@ pub async fn render_image(
             return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
         }
         let width = w.clamp(MIN_PREVIEW_WIDTH as i32, MAX_PREVIEW_WIDTH as i32) as u32;
+        let etag = format!("\"{}-{}-{}\"", full_path.to_string_lossy(), width, mtime);
+        if headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+            == Some(etag.as_str())
+        {
+            return Ok(Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(header::ETAG, etag)
+                .body(Body::empty())
+                .unwrap());
+        }
         let key = PreviewKey {
             path: full_path.to_string_lossy().into_owned(),
             width,
@@ -220,10 +245,7 @@ pub async fn render_image(
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "image/jpeg")
             .header(header::CACHE_CONTROL, "public, max-age=86400")
-            .header(
-                header::ETAG,
-                format!("\"{}-{}-{}\"", key.path, width, mtime),
-            )
+            .header(header::ETAG, etag)
             .body(Body::from(bytes))
             .unwrap());
     }
@@ -385,7 +407,7 @@ async fn upload_form(
                 })
         })
         .unwrap_or("");
-    if provided.is_empty() || provided != api_key {
+    if provided.is_empty() || !constant_time_eq(provided.as_bytes(), api_key.as_bytes()) {
         return Err((
             StatusCode::UNAUTHORIZED,
             "invalid or missing API key".into(),
@@ -463,7 +485,7 @@ async fn save_image_bytes(
 
     // Index immediately so the image is available without waiting on the watcher.
     let target_str = target.clone();
-    let info = tokio::task::spawn_blocking(move || load_image_info(&target_str))
+    let info = tokio::task::spawn_blocking(move || load_image_info(&target_str, &target_str))
         .await
         .unwrap_or(None);
     match info {
@@ -484,6 +506,19 @@ async fn save_image_bytes(
             ))
         }
     }
+}
+
+/// Constant-time byte comparison so API-key checks don't leak the key via
+/// response timing. Length is compared first (length itself isn't secret).
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn file_name_of(path: &str) -> String {

@@ -2,7 +2,7 @@ pub mod app;
 pub mod controllers;
 use crate::app::ImageFile;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::metadata;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,17 +21,25 @@ pub struct ImageDir {
     pub canonical: PathBuf,
 }
 
-/// Normalize configured `--dir` values. Missing dirs are skipped with a warning.
+/// Normalize configured `--dir` values. Missing dirs are skipped with a warning;
+/// dirs whose canonical path was already seen are deduped (keeping the first).
 pub fn resolve_dirs(dirs: &[PathBuf]) -> Vec<ImageDir> {
     let mut out = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
     for d in dirs {
         let display = d.to_string_lossy().into_owned();
         match std::fs::canonicalize(d) {
-            Ok(canonical) => out.push(ImageDir {
-                // Keys keep the dir as the user typed it (without trailing '/').
-                display: display.trim_end_matches('/').to_string(),
-                canonical,
-            }),
+            Ok(canonical) => {
+                if !seen.insert(canonical.clone()) {
+                    eprintln!("warning: image dir '{}' resolves to an already-configured dir; skipping duplicate", display);
+                    continue;
+                }
+                out.push(ImageDir {
+                    // Keys keep the dir as the user typed it (without trailing '/').
+                    display: display.trim_end_matches('/').to_string(),
+                    canonical,
+                })
+            }
             Err(e) => eprintln!("warning: image dir '{}' not found or not a directory ({}); skipping", display, e),
         }
     }
@@ -99,20 +107,23 @@ pub fn unique_image_path(dir: &str, filename: &str) -> String {
     }
 }
 
-/// Load image dimensions + metadata into an `ImageFile` (path = the key).
+/// Load image dimensions + metadata into an `ImageFile`.
+/// `key` is the canonical index key; `fs_path` is the on-disk location to
+/// actually read (they may differ when the display prefix isn't a path).
 /// NOTE: libvips types are !Send — call this from a synchronous context or
 /// inside a single spawn_blocking closure; never across async task boundaries.
-pub fn load_image_info(path_str: &str) -> Option<Arc<ImageFile>> {
-    let img = libvips::VipsImage::new_from_file(path_str).ok()?;
+pub fn load_image_info(key: &str, fs_path: &str) -> Option<Arc<ImageFile>> {
+    let img = libvips::VipsImage::new_from_file(fs_path).ok()?;
     let width = img.get_width();
     let height = img.get_height();
     drop(img);
-    let filename = Path::new(path_str)
+    let filename = Path::new(fs_path)
         .file_name()
         .map(|e| e.to_string_lossy().into_owned());
-    let modified_at = metadata(path_str).ok().and_then(|m| m.modified().ok().map(Into::<DateTime<Local>>::into));
+    let modified_at = metadata(fs_path).ok().and_then(|m| m.modified().ok().map(Into::<DateTime<Local>>::into));
     Some(Arc::new(ImageFile {
-        path: path_str.to_string(),
+        path: key.to_string(),
+        fs_path: fs_path.to_string(),
         title: filename,
         width,
         height,
@@ -135,7 +146,7 @@ pub fn scan_images(dirs: &[ImageDir]) -> (HashMap<String, Arc<ImageFile>>, Vec<A
                 continue;
             };
             let key = format!("{}/{}", dir.display, rel);
-            match load_image_info(&key) {
+            match load_image_info(&key, &path.to_string_lossy()) {
                 Some(img) => image_list.push(img),
                 None => println!("err reading image: {}", key),
             }
@@ -191,9 +202,10 @@ pub fn spawn_image_watcher(
                     };
                     // Load dims synchronously (vips is not Send-safe). Retry a
                     // few times in case the file is still being written.
+                    let fs_path = path.to_string_lossy().into_owned();
                     let mut image_file = None;
                     for _retry in 0..5 {
-                        if let Some(img) = load_image_info(&path_str) {
+                        if let Some(img) = load_image_info(&path_str, &fs_path) {
                             image_file = Some(img);
                             break;
                         }
@@ -222,22 +234,19 @@ pub fn spawn_image_watcher(
             }
             EventKind::Remove(_) => {
                 for path in &evt.paths {
-                    let Some(title) = path.file_name().map(|e| e.to_string_lossy().into_owned()) else { continue };
+                    // Resolve the removed file through the canonical dirs —
+                    // never match by bare filename, which would also evict
+                    // same-named files living under other dirs.
+                    let Some(path_str) = relative_image_key(path, &watch_dirs) else { continue };
                     let images2 = Arc::clone(&images);
                     let image_list2 = Arc::clone(&image_list);
                     handle.spawn(async move {
                         let mut map = images2.write().await;
                         let mut list = image_list2.write().await;
-                        let matched: Vec<String> = map
-                            .iter()
-                            .filter(|(_, img)| img.title.as_deref() == Some(title.as_str()))
-                            .map(|(k, _)| k.clone())
-                            .collect();
-                        for key in &matched {
-                            map.remove(key);
-                            list.retain(|img| &img.path != key);
+                        if map.remove(&path_str).is_some() {
+                            list.retain(|img| img.path != path_str);
+                            eprintln!("Removed image: {}", path_str);
                         }
-                        eprintln!("Removed image: {}", title);
                     });
                 }
             }
@@ -248,10 +257,11 @@ pub fn spawn_image_watcher(
                 }
                 // Refresh mtime + dims when they change.
                 let Some(path_str) = relative_image_key(p, &watch_dirs) else { return };
-                let modified_at = std::fs::metadata(&path_str)
+                let fs_path = p.to_string_lossy().into_owned();
+                let modified_at = std::fs::metadata(p)
                     .ok()
                     .and_then(|m| m.modified().ok().map(Into::<DateTime<Local>>::into));
-                let Some(new_dims) = libvips::VipsImage::new_from_file(&path_str).ok().map(|img| {
+                let Some(new_dims) = libvips::VipsImage::new_from_file(&fs_path).ok().map(|img| {
                     let (w, h) = (img.get_width(), img.get_height());
                     drop(img);
                     (w, h)
@@ -268,6 +278,7 @@ pub fn spawn_image_watcher(
                         if new_dims != (img.width, img.height) || modified_at != img.modified_at {
                             let new_image = Arc::new(ImageFile {
                                 path: path_str.clone(),
+                                fs_path: fs_path.clone(),
                                 title: img.title.clone(),
                                 width: new_dims.0,
                                 height: new_dims.1,
@@ -324,6 +335,14 @@ mod tests {
         // Re-inserting replaces bytes and does not grow the cache.
         cache.insert(key("a"), vec![9]);
         assert_eq!(cache.get(&key("a")), Some(&[9][..]));
+    }
+
+    #[test]
+    fn resolve_dirs_dedupes_canonical_paths() {
+        std::fs::create_dir_all("./images").ok();
+        // Same dir given twice via different spellings -> only one entry.
+        let dirs = resolve_dirs(&[PathBuf::from("./images"), PathBuf::from("./images/")]);
+        assert_eq!(dirs.len(), 1);
     }
 
     #[test]
